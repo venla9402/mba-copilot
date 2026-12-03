@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FileText,
   FolderUp,
+  GraduationCap,
   Menu,
   MessageSquarePlus,
   Send,
@@ -52,6 +53,7 @@ import {
   uploadPath,
   withUploadedDocument,
 } from '@/lib/uploads';
+import { gradingRequest, QUIZ_REQUEST, quizSettings } from '@/lib/quiz';
 
 // Chunks embedded per /embed-batch request. A whole batch's text stays well
 // under Vercel's 4.5MB body limit, and each request finishes well under the
@@ -119,6 +121,8 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  // The quiz waiting for answers: its questions and the documents they were drawn from.
+  const [quiz, setQuiz] = useState<{ questions: string; scope: string[] | undefined } | null>(null);
   const [documents, setDocuments] = useState<Document[]>([]);
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   // Empty folders kept in this browser: made with "New folder", or emptied by a move.
@@ -249,17 +253,17 @@ export default function Home() {
     }
   }, [error]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isLoading) return;
-    // undefined searches every document, [] none, and null means the document list
-    // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
-    const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
-    if (scope === null) return;
-
-    const userMessage = input.trim();
-    setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+  /**
+   * Add `shown` to the chat as the student's turn, send `message` to the copilot and add
+   * its answer. Resolves to the response, or null when the request failed.
+   */
+  const ask = async (
+    shown: string,
+    message: string,
+    askSettings: ChatSettings,
+    scope: string[] | undefined,
+  ): Promise<ChatResponse | null> => {
+    setMessages((prev) => [...prev, { role: 'user', content: shown }]);
     setIsLoading(true);
     setError(null);
 
@@ -268,9 +272,9 @@ export default function Home() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          message: userMessage,
+          message,
           history: messages.map(({ role, content }) => ({ role, content })), // Only send role and content, not sources
-          settings: settings,
+          settings: askSettings,
           document_ids: scope,
         }),
       });
@@ -290,6 +294,7 @@ export default function Home() {
           weakMatches: data.weak_matches,
         },
       ]);
+      return data;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'An error occurred';
       setError(errorMessage);
@@ -300,9 +305,45 @@ export default function Home() {
           content: 'Sorry, I encountered an error. Please try again.',
         },
       ]);
+      return null;
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text || isLoading) return;
+    if (quiz) {
+      setInput('');
+      const graded = await ask(text, gradingRequest(quiz.questions, text), quizSettings(settings), quiz.scope);
+      // If grading failed, the quiz stays open and the answers go back in the box.
+      if (graded) setQuiz(null);
+      else setInput(text);
+      return;
+    }
+    // undefined searches every document, [] none, and null means the document list
+    // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
+    const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
+    if (scope === null) return;
+
+    setInput('');
+    await ask(text, text, settings, scope);
+  };
+
+  const startQuiz = async () => {
+    const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
+    if (scope === null || isLoading) return;
+    setQuiz(null);
+    const data = await ask(
+      `Quiz me on ${scopeLabel(selectedDocIds, documents.map((d) => d.id), documentsLoaded)}`,
+      QUIZ_REQUEST,
+      quizSettings(settings),
+      scope,
+    );
+    // No sources means no text was found, so there is nothing to answer.
+    if (data && data.sources.length > 0) setQuiz({ questions: data.answer, scope });
   };
 
   const processFiles = useCallback(async (files: File[]) => {
@@ -673,6 +714,7 @@ export default function Home() {
       return;
     }
     setMessages([]);
+    setQuiz(null);
     setInput('');
     setError(null);
     setExpandedSources(new Set());
@@ -900,6 +942,17 @@ export default function Home() {
               </div>
             </div>
             <button
+              onClick={startQuiz}
+              disabled={
+                isLoading || !documentsLoaded || documents.length === 0 || searchScope === 'no documents'
+              }
+              className="flex items-center gap-2 px-3 py-2 text-sm font-medium text-white bg-columbia-600 hover:bg-columbia-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Five questions on your ticked documents"
+            >
+              <GraduationCap className="w-5 h-5" />
+              <span className="hidden sm:inline">Quiz me</span>
+            </button>
+            <button
               onClick={handleNewChat}
               className="p-2 hover:bg-slate-100 rounded-lg transition-colors"
               title="New Chat"
@@ -1030,7 +1083,26 @@ export default function Home() {
 
           {/* Input */}
           <div className="border-t border-slate-200 bg-white p-4">
-            <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex gap-3">
+            {quiz && (
+              <div className="max-w-3xl mx-auto mb-2 flex items-center justify-between text-sm text-slate-600">
+                <span>Quiz in progress: type your answers, then press Send.</span>
+                <button type="button" onClick={() => setQuiz(null)} className="underline">
+                  Cancel quiz
+                </button>
+              </div>
+            )}
+            <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex items-end gap-3">
+              {quiz ? (
+                <textarea
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  placeholder={'1. ...\n2. ...'}
+                  aria-label="Your quiz answers"
+                  rows={5}
+                  className="flex-1 px-4 py-3 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-columbia-500 focus:border-transparent transition-shadow"
+                  disabled={isLoading}
+                />
+              ) : (
               <input
                 type="text"
                 value={input}
@@ -1047,6 +1119,7 @@ export default function Home() {
                 className="flex-1 px-4 py-3 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-columbia-500 focus:border-transparent transition-shadow"
                 disabled={isLoading}
               />
+              )}
               <button
                 type="submit"
                 disabled={!input.trim() || isLoading || !documentsLoaded}
